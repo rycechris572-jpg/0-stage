@@ -67,15 +67,19 @@ local DEFAULTS = {
 }
 
 local COLORS = {
-	window = Color3.fromRGB(15, 15, 15),
-	panel = Color3.fromRGB(20, 20, 20),
-	field = Color3.fromRGB(28, 28, 28),
-	border = Color3.fromRGB(52, 52, 52),
-	borderStrong = Color3.fromRGB(90, 90, 90),
-	accent = Color3.fromRGB(110, 170, 255),
-	accentDim = Color3.fromRGB(43, 74, 122),
-	text = Color3.fromRGB(216, 216, 216),
-	dim = Color3.fromRGB(138, 138, 138),
+	window = Color3.fromRGB(18, 18, 20),
+	sidebar = Color3.fromRGB(22, 22, 24),
+	panel = Color3.fromRGB(24, 24, 26),
+	field = Color3.fromRGB(32, 32, 35),
+	tab = Color3.fromRGB(40, 40, 44),
+	border = Color3.fromRGB(46, 46, 50),
+	borderStrong = Color3.fromRGB(92, 92, 98),
+	accent = Color3.fromRGB(150, 96, 118),
+	accentDim = Color3.fromRGB(96, 60, 76),
+	text = Color3.fromRGB(235, 235, 238),
+	dim = Color3.fromRGB(150, 150, 156),
+	good = Color3.fromRGB(90, 200, 120),
+	bad = Color3.fromRGB(220, 70, 70),
 }
 
 -- State.
@@ -339,6 +343,71 @@ local function aimedAt(distance, dot, cosLimit)
 	return distance <= 4 or dot >= cosLimit
 end
 
+---How fast an enemy closes on us along the flat line between us; negative is moving away.
+---@param enemyRoot BasePart
+---@param myRoot BasePart
+---@return number
+local function closingSpeed(enemyRoot, myRoot)
+	local offset = (myRoot.Position - enemyRoot.Position) * Vector3.new(1, 0, 1)
+	if offset.Magnitude < 0.1 then
+		return 0
+	end
+
+	local relative = (enemyRoot.AssemblyLinearVelocity - myRoot.AssemblyLinearVelocity) * Vector3.new(1, 0, 1)
+	return relative:Dot(offset.Unit)
+end
+
+---Whether an enemy's swing is meant for us: nobody else stands closer in front of them.
+---@param enemyRoot BasePart
+---@param myRoot BasePart
+---@param cosLimit number
+---@return boolean
+local function swingsAtUs(enemyRoot, myRoot, cosLimit)
+	local look = enemyRoot.CFrame.LookVector * Vector3.new(1, 0, 1)
+	if look.Magnitude < 0.1 then
+		return true
+	end
+
+	look = look.Unit
+
+	-- Lower is better: close and dead ahead wins.
+	local function score(position)
+		local offset = (position - enemyRoot.Position) * Vector3.new(1, 0, 1)
+		local distance = offset.Magnitude
+		if distance < 0.1 then
+			return 0
+		end
+
+		local dot = look:Dot(offset.Unit)
+		if distance > 4 and dot < cosLimit then
+			return nil
+		end
+
+		return distance * (2 - dot)
+	end
+
+	local mine = score(myRoot.Position)
+	if not mine then
+		return false
+	end
+
+	for _, player in ipairs(playersService:GetPlayers()) do
+		local character = player.Character
+		if player ~= localPlayer and character and character ~= enemyRoot.Parent then
+			local root = character:FindFirstChild("HumanoidRootPart")
+			local humanoid = character:FindFirstChildOfClass("Humanoid")
+			if root and humanoid and humanoid.Health > 0 then
+				local other = score(root.Position)
+				if other and other < mine * 0.85 then
+					return false
+				end
+			end
+		end
+	end
+
+	return true
+end
+
 ---Delay, range and name of the side dash zone a distance falls in.
 ---@param distance number
 ---@return number?, number?, string?
@@ -437,6 +506,7 @@ function Threats.onTrack(record, track, polled)
 		length = track.Length > 0 and track.Length or 0.5,
 		t0 = track.TimePosition,
 		fired = false,
+		known = id ~= nil and Learned.m1[id] ~= nil,
 	}
 
 	if kind == "SIDE" then
@@ -501,7 +571,20 @@ function Threats.evaluate(entry, now, myRoot)
 			return true
 		end
 
-		if distance <= Settings.blockRange and aimedAt(distance, dot, math.cos(math.rad(Settings.blockAim))) then
+		-- A move we only guessed is an M1 has to be tighter: close and squarely at us.
+		local range = entry.known and Settings.blockRange or math.min(Settings.blockRange, 11)
+		local angle = entry.known and Settings.blockAim or math.min(Settings.blockAim, 35)
+		local cosLimit = math.cos(math.rad(angle))
+
+		-- Only a swing at us counts: pointed our way, meant for us rather than someone nearer,
+		-- and not a swing from somebody backing off.
+		local atUs = distance <= range
+			and aimedAt(distance, dot, cosLimit)
+			and (distance > 4 or dot > 0)
+			and not (distance > 8 and closingSpeed(entry.record.root, myRoot) < -8)
+			and swingsAtUs(entry.record.root, myRoot, cosLimit)
+
+		if atUs then
 			local remaining = math.clamp(entry.length - (elapsed + entry.t0), 0.3, 1.2)
 			Block.request(remaining + BLOCK_TAIL + pingLead())
 			log(string.format("%s M1: block held %.2fs, d=%.1f", name, remaining, distance))
@@ -517,11 +600,13 @@ function Threats.evaluate(entry, now, myRoot)
 		end
 
 		if distance <= Settings.shoveRange and aimedAt(distance, dot, math.cos(math.rad(Settings.blockAim))) then
+			-- A swing a moment ago blocks this one; keep trying until it goes out.
 			if Input.m1Through("shove") then
 				log(string.format("%s shove: M1 sent, d=%.1f", name, distance))
+				return true
 			end
 
-			return true
+			return false
 		end
 
 		return false
@@ -532,16 +617,22 @@ function Threats.evaluate(entry, now, myRoot)
 			return true
 		end
 
-		-- Not close enough yet, or not turned at us yet: keep watching the dash.
-		if distance > entry.zoneRange + 4 or not aimedAt(distance, dot, LOOSE_COS) or elapsed < entry.delay then
+		-- Coming at us: turned our way, or already closing in on us.
+		local comingAtUs = aimedAt(distance, dot, LOOSE_COS) or closingSpeed(entry.record.root, myRoot) > 6
+
+		-- Not close enough yet or not coming at us: keep watching the dash. With a delay of 0
+		-- the M1 goes out on the frame the dash qualifies.
+		if distance > entry.zoneRange + 4 or not comingAtUs or elapsed < entry.delay then
 			return false
 		end
 
+		-- A swing a moment ago blocks this one; keep trying until it goes out.
 		if Input.m1Through("side dash") then
 			log(string.format("%s side dash (%s mode): M1 sent after %.0f ms, d=%.1f", name, entry.zoneName, elapsed * 1000, distance))
+			return true
 		end
 
-		return true
+		return false
 	end
 
 	return true
@@ -786,6 +877,13 @@ local function outline(instance, color)
 	}, instance)
 end
 
+---Round the corners of a frame.
+---@param instance Instance
+---@param radius number
+local function corner(instance, radius)
+	create("UICorner", { CornerRadius = UDim.new(0, radius) }, instance)
+end
+
 ---Whether an input is a click or a touch.
 ---@param input InputObject
 ---@return boolean
@@ -802,13 +900,13 @@ local function label(parent, properties)
 		properties.BackgroundTransparency = 1
 	end
 
-	properties.Font = Enum.Font.Code
+	properties.Font = properties.Font or Enum.Font.Gotham
 	properties.TextSize = properties.TextSize or 12
 	properties.TextColor3 = properties.TextColor3 or COLORS.text
 	return create("TextLabel", properties, parent)
 end
 
----Bordered group with its title sitting on the top edge; returns the frame rows go into.
+---Rounded card with its title at the top; returns the frame rows go into.
 ---@param page Instance
 ---@param title string
 ---@return Frame
@@ -820,31 +918,31 @@ function Gui.group(page, title)
 		BackgroundColor3 = COLORS.panel,
 		BorderSizePixel = 0,
 	}, page)
+	corner(box, 6)
 	outline(box)
-
-	label(box, {
-		Position = UDim2.fromOffset(8, -8),
-		Size = UDim2.fromOffset(0, 14),
-		AutomaticSize = Enum.AutomaticSize.X,
-		BackgroundTransparency = 0,
-		BackgroundColor3 = COLORS.window,
-		Text = " " .. title .. " ",
-		TextColor3 = COLORS.accent,
-		ZIndex = 2,
-	})
 
 	local inner = create("Frame", {
 		Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundTransparency = 1,
 	}, box)
-	create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, inner)
+	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, inner)
 	create("UIPadding", {
-		PaddingTop = UDim.new(0, 12),
-		PaddingBottom = UDim.new(0, 8),
-		PaddingLeft = UDim.new(0, 8),
-		PaddingRight = UDim.new(0, 8),
+		PaddingTop = UDim.new(0, 10),
+		PaddingBottom = UDim.new(0, 10),
+		PaddingLeft = UDim.new(0, 12),
+		PaddingRight = UDim.new(0, 12),
 	}, inner)
+
+	label(inner, {
+		LayoutOrder = Gui.nextOrder(inner),
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = title,
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+	})
 
 	return inner
 end
@@ -856,7 +954,7 @@ end
 function Gui.toggle(parent, text, key)
 	local row = create("TextButton", {
 		LayoutOrder = Gui.nextOrder(parent),
-		Size = UDim2.new(1, 0, 0, 22),
+		Size = UDim2.new(1, 0, 0, 24),
 		BackgroundTransparency = 1,
 		Text = "",
 		AutoButtonColor = false,
@@ -865,20 +963,31 @@ function Gui.toggle(parent, text, key)
 	local box = create("Frame", {
 		AnchorPoint = Vector2.new(0, 0.5),
 		Position = UDim2.new(0, 0, 0.5, 0),
-		Size = UDim2.fromOffset(14, 14),
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundColor3 = COLORS.field,
 		BorderSizePixel = 0,
 	}, row)
+	corner(box, 3)
 	outline(box, COLORS.borderStrong)
 
+	local mark = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(8, 8),
+		BackgroundColor3 = COLORS.accent,
+		BorderSizePixel = 0,
+	}, box)
+	corner(mark, 2)
+
 	label(row, {
-		Position = UDim2.fromOffset(22, 0),
-		Size = UDim2.new(1, -22, 1, 0),
+		Position = UDim2.fromOffset(26, 0),
+		Size = UDim2.new(1, -26, 1, 0),
 		Text = text,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	})
 
 	local function refresh()
-		box.BackgroundColor3 = Settings[key] and COLORS.accent or COLORS.field
+		mark.Visible = Settings[key] == true
 	end
 
 	connect(row.Activated, function()
@@ -919,9 +1028,11 @@ function Gui.slider(parent, text, key, minimum, maximum, step, suffix, scroller)
 		BackgroundColor3 = COLORS.field,
 		BorderSizePixel = 0,
 	}, row)
+	corner(bar, 4)
 	outline(bar)
 
 	local fill = create("Frame", { BackgroundColor3 = COLORS.accentDim, BorderSizePixel = 0 }, bar)
+	corner(fill, 4)
 	local value = label(bar, { Size = UDim2.new(1, 0, 1, 0), ZIndex = 2 })
 
 	local function refresh()
@@ -971,16 +1082,16 @@ end
 function Gui.button(parent, text, callback)
 	local button = create("TextButton", {
 		LayoutOrder = Gui.nextOrder(parent),
-		Size = UDim2.new(1, 0, 0, 24),
-		BackgroundColor3 = COLORS.field,
+		Size = UDim2.new(1, 0, 0, 26),
+		BackgroundColor3 = COLORS.accent,
 		BorderSizePixel = 0,
 		Text = text,
 		TextColor3 = COLORS.text,
-		Font = Enum.Font.Code,
+		Font = Enum.Font.GothamMedium,
 		TextSize = 12,
 		AutoButtonColor = false,
 	}, parent)
-	outline(button)
+	corner(button, 4)
 	connect(button.Activated, callback)
 	return button
 end
@@ -996,7 +1107,7 @@ end
 ---Show which learn mode is armed.
 function Gui.refreshLearn()
 	for mode, button in pairs(Gui.learnButtons or {}) do
-		button.BackgroundColor3 = Learn.mode == mode and COLORS.accentDim or COLORS.field
+		button.BackgroundColor3 = Learn.mode == mode and COLORS.accentDim or COLORS.accent
 	end
 end
 
@@ -1008,65 +1119,87 @@ function Gui.build()
 
 	local window = create("Frame", {
 		Position = UDim2.new(0, 60, 0, 36),
-		Size = UDim2.fromOffset(440, 300),
+		Size = UDim2.fromOffset(470, 310),
 		BackgroundColor3 = COLORS.window,
 		BorderSizePixel = 0,
 	}, screen)
+	corner(window, 8)
 	outline(window)
 
-	local title = label(window, {
-		Position = UDim2.fromOffset(10, 0),
-		Size = UDim2.new(1, -50, 0, 26),
-		Text = "0 stage",
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextSize = 13,
-	})
-	create("Frame", {
-		Position = UDim2.fromOffset(0, 26),
-		Size = UDim2.new(1, 0, 0, 1),
-		BackgroundColor3 = COLORS.accent,
+	local sidebar = create("Frame", {
+		Size = UDim2.new(0, 112, 1, 0),
+		BackgroundColor3 = COLORS.sidebar,
 		BorderSizePixel = 0,
 	}, window)
-
-	local close = create("TextButton", {
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -2, 0, 0),
-		Size = UDim2.fromOffset(30, 26),
-		BackgroundTransparency = 1,
-		Text = "-",
-		TextColor3 = COLORS.dim,
-		Font = Enum.Font.Code,
-		TextSize = 16,
-	}, window)
-
-	local tabColumn = create("Frame", {
-		Position = UDim2.fromOffset(0, 27),
-		Size = UDim2.new(0, 88, 1, -27),
-		BackgroundTransparency = 1,
-	}, window)
+	corner(sidebar, 8)
 	create("Frame", {
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, 0, 0, 0),
 		Size = UDim2.new(0, 1, 1, 0),
 		BackgroundColor3 = COLORS.border,
 		BorderSizePixel = 0,
-	}, tabColumn)
+	}, sidebar)
+
+	-- The title block is the drag handle.
+	local title = label(sidebar, {
+		Position = UDim2.fromOffset(12, 10),
+		Size = UDim2.new(1, -40, 0, 24),
+		Text = "0 stage",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamBold,
+		TextSize = 18,
+	})
+	label(sidebar, {
+		Position = UDim2.fromOffset(12, 34),
+		Size = UDim2.new(1, -20, 0, 12),
+		Text = "M1 TOOLS",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextSize = 9,
+	})
+
+	local close = create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -6, 0, 8),
+		Size = UDim2.fromOffset(22, 22),
+		BackgroundColor3 = COLORS.field,
+		BorderSizePixel = 0,
+		Text = "-",
+		TextColor3 = COLORS.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+	}, sidebar)
+	corner(close, 4)
+
+	local function header(text, y)
+		label(sidebar, {
+			Position = UDim2.fromOffset(12, y),
+			Size = UDim2.new(1, -20, 0, 14),
+			Text = text,
+			TextColor3 = COLORS.dim,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextSize = 11,
+		})
+	end
+
+	header("Features", 62)
+	header("Utility", 126)
 
 	local pages, tabs = {}, {}
 	local function select(name)
 		for pageName, page in pairs(pages) do
-			page.Visible = pageName == name
 			local active = pageName == name
+			page.Visible = active
 			tabs[pageName].button.TextColor3 = active and COLORS.text or COLORS.dim
 			tabs[pageName].button.BackgroundTransparency = active and 0 or 1
 			tabs[pageName].bar.Visible = active
 		end
 	end
 
-	local function addPage(name, order)
+	local function addPage(name, y)
 		local page = create("ScrollingFrame", {
-			Position = UDim2.fromOffset(98, 32),
-			Size = UDim2.new(1, -108, 1, -40),
+			Position = UDim2.fromOffset(122, 10),
+			Size = UDim2.new(1, -132, 1, -20),
 			BackgroundTransparency = 1,
 			BorderSizePixel = 0,
 			ScrollBarThickness = 3,
@@ -1075,24 +1208,30 @@ function Gui.build()
 			AutomaticCanvasSize = Enum.AutomaticSize.Y,
 			Visible = false,
 		}, window)
-		create("UIListLayout", { Padding = UDim.new(0, 16), SortOrder = Enum.SortOrder.LayoutOrder }, page)
-		create("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8) }, page)
+		create("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+		create("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 8) }, page)
 		pages[name] = page
 
 		local button = create("TextButton", {
-			Position = UDim2.fromOffset(0, 6 + (order - 1) * 28),
-			Size = UDim2.new(1, -1, 0, 28),
-			BackgroundColor3 = COLORS.panel,
+			Position = UDim2.fromOffset(8, y),
+			Size = UDim2.new(1, -16, 0, 30),
+			BackgroundColor3 = COLORS.tab,
+			BackgroundTransparency = 1,
 			BorderSizePixel = 0,
-			Text = "  " .. name,
+			Text = name,
 			TextXAlignment = Enum.TextXAlignment.Left,
 			TextColor3 = COLORS.dim,
-			Font = Enum.Font.Code,
-			TextSize = 12,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 13,
 			AutoButtonColor = false,
-		}, tabColumn)
+		}, sidebar)
+		corner(button, 6)
+		create("UIPadding", { PaddingLeft = UDim.new(0, 14) }, button)
+
 		local bar = create("Frame", {
-			Size = UDim2.new(0, 2, 1, 0),
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, -10, 0.5, 0),
+			Size = UDim2.fromOffset(2, 16),
 			BackgroundColor3 = COLORS.accent,
 			BorderSizePixel = 0,
 			Visible = false,
@@ -1106,7 +1245,7 @@ function Gui.build()
 	end
 
 	-- Combat: every feature lives here.
-	local combat = addPage("Combat", 1)
+	local combat = addPage("Combat", 80)
 
 	local block = Gui.group(combat, "M1 Block")
 	Gui.toggle(block, "Auto block", "autoBlock")
@@ -1132,7 +1271,7 @@ function Gui.build()
 	Gui.slider(shove, "Range", "shoveRange", 0, 40, 1, " studs", combat)
 
 	-- Misc: learning moves, logging and unloading.
-	local misc = addPage("Misc", 2)
+	local misc = addPage("Misc", 144)
 
 	local learn = Gui.group(misc, "Learn")
 	Gui.learnButtons = {}
@@ -1170,18 +1309,66 @@ function Gui.build()
 
 	select("Combat")
 
+	-- Status chip at the bottom of the sidebar.
+	local chip = create("Frame", {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 8, 1, -8),
+		Size = UDim2.new(1, -16, 0, 36),
+		BackgroundColor3 = COLORS.field,
+		BorderSizePixel = 0,
+	}, sidebar)
+	corner(chip, 6)
+	outline(chip)
+	local dot = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 8, 0.5, 0),
+		Size = UDim2.fromOffset(8, 8),
+		BackgroundColor3 = COLORS.bad,
+		BorderSizePixel = 0,
+	}, chip)
+	corner(dot, 4)
+	local chipTitle = label(chip, {
+		Position = UDim2.fromOffset(22, 4),
+		Size = UDim2.new(1, -26, 0, 14),
+		Text = "Auto block",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 11,
+	})
+	local chipSub = label(chip, {
+		Position = UDim2.fromOffset(22, 18),
+		Size = UDim2.new(1, -26, 0, 12),
+		Text = "off",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextSize = 10,
+	})
+
+	local nextChip = 0
+	connect(runService.Heartbeat, function()
+		local now = os.clock()
+		if now < nextChip then
+			return
+		end
+
+		nextChip = now + 0.5
+		dot.BackgroundColor3 = Settings.autoBlock and COLORS.good or COLORS.bad
+		chipSub.Text = Settings.autoBlock and "on" or "off"
+	end)
+
 	-- Collapsed, the menu leaves a small square to bring it back.
 	local opener = create("TextButton", {
-		Position = UDim2.new(0, 12, 0.5, -16),
-		Size = UDim2.fromOffset(32, 32),
+		Position = UDim2.new(0, 12, 0.5, -18),
+		Size = UDim2.fromOffset(36, 36),
 		BackgroundColor3 = COLORS.window,
 		BorderSizePixel = 0,
 		Text = "0",
 		TextColor3 = COLORS.accent,
-		Font = Enum.Font.Code,
-		TextSize = 14,
+		Font = Enum.Font.GothamBold,
+		TextSize = 16,
 		Visible = false,
 	}, screen)
+	corner(opener, 8)
 	outline(opener, COLORS.accent)
 
 	connect(close.Activated, function()

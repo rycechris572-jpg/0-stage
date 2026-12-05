@@ -12,6 +12,7 @@ local userInputService = game:GetService("UserInputService")
 local statsService = game:GetService("Stats")
 local httpService = game:GetService("HttpService")
 local coreGui = game:GetService("CoreGui")
+local tweenService = game:GetService("TweenService")
 
 -- Constants.
 local BLOCK_KEY = Enum.KeyCode.F
@@ -67,19 +68,19 @@ local DEFAULTS = {
 }
 
 local COLORS = {
-	window = Color3.fromRGB(18, 18, 20),
-	sidebar = Color3.fromRGB(22, 22, 24),
-	panel = Color3.fromRGB(24, 24, 26),
-	field = Color3.fromRGB(32, 32, 35),
-	tab = Color3.fromRGB(40, 40, 44),
-	border = Color3.fromRGB(46, 46, 50),
-	borderStrong = Color3.fromRGB(92, 92, 98),
-	accent = Color3.fromRGB(150, 96, 118),
-	accentDim = Color3.fromRGB(96, 60, 76),
-	text = Color3.fromRGB(235, 235, 238),
-	dim = Color3.fromRGB(150, 150, 156),
-	good = Color3.fromRGB(90, 200, 120),
-	bad = Color3.fromRGB(220, 70, 70),
+	window = Color3.fromRGB(16, 18, 23),
+	sidebar = Color3.fromRGB(18, 20, 26),
+	panel = Color3.fromRGB(23, 26, 33),
+	field = Color3.fromRGB(32, 36, 46),
+	tab = Color3.fromRGB(40, 46, 60),
+	border = Color3.fromRGB(42, 47, 59),
+	borderStrong = Color3.fromRGB(66, 74, 92),
+	accent = Color3.fromRGB(46, 140, 255),
+	accentDim = Color3.fromRGB(28, 88, 170),
+	text = Color3.fromRGB(226, 231, 240),
+	dim = Color3.fromRGB(132, 141, 158),
+	good = Color3.fromRGB(72, 210, 140),
+	bad = Color3.fromRGB(235, 84, 96),
 }
 
 -- State.
@@ -466,7 +467,10 @@ function Threats.onTrack(record, track, polled)
 	local now = os.clock()
 	local last = Threats.seen[track]
 	if last and (polled or now - last < 0.05) then
-		return
+		-- A polled track that just restarted is a new play whose event was missed.
+		if not (polled and track.TimePosition < 0.12 and now - last > 0.3) then
+			return
+		end
 	end
 	Threats.seen[track] = now
 
@@ -617,8 +621,15 @@ function Threats.evaluate(entry, now, myRoot)
 			return true
 		end
 
-		-- Coming at us: turned our way, or already closing in on us.
-		local comingAtUs = aimedAt(distance, dot, LOOSE_COS) or closingSpeed(entry.record.root, myRoot) > 6
+		-- A dash that closes in switches to the nearer zone, so it gets that zone's delay.
+		local zoneDelay, zoneRange, zoneName = pickZone(distance)
+		if zoneDelay and zoneDelay < entry.delay then
+			entry.delay, entry.zoneRange, entry.zoneName = zoneDelay, zoneRange, zoneName
+		end
+
+		-- Close up a side dash is answered at once whichever way they face, since it is
+		-- already on top of us. Further out it has to be turned our way or closing in.
+		local comingAtUs = entry.zoneName == "close" or aimedAt(distance, dot, LOOSE_COS) or closingSpeed(entry.record.root, myRoot) > 6
 
 		-- Not close enough yet or not coming at us: keep watching the dash. With a delay of 0
 		-- the M1 goes out on the frame the dash qualifies.
@@ -841,6 +852,9 @@ end
 
 -- Gui.
 
+local FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local SMOOTH = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
 ---Next layout slot inside a container, so rows keep the order they were built in.
 ---@param parent Instance
 ---@return number
@@ -866,13 +880,24 @@ local function create(className, properties, parent)
 	return instance
 end
 
+---Animate properties of an instance.
+---@param instance Instance
+---@param properties table
+---@param info TweenInfo?
+local function tween(instance, properties, info)
+	tweenService:Create(instance, info or FAST, properties):Play()
+end
+
 ---One pixel outline around a frame.
 ---@param instance Instance
 ---@param color Color3?
-local function outline(instance, color)
-	create("UIStroke", {
+---@param transparency number?
+---@return UIStroke
+local function outline(instance, color, transparency)
+	return create("UIStroke", {
 		Color = color or COLORS.border,
 		Thickness = 1,
+		Transparency = transparency or 0,
 		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
 	}, instance)
 end
@@ -906,11 +931,12 @@ local function label(parent, properties)
 	return create("TextLabel", properties, parent)
 end
 
----Rounded card with its title at the top; returns the frame rows go into.
+---Rounded card with a short title and an optional one line description.
 ---@param page Instance
 ---@param title string
+---@param description string?
 ---@return Frame
-function Gui.group(page, title)
+function Gui.group(page, title, description)
 	local box = create("Frame", {
 		LayoutOrder = Gui.nextOrder(page),
 		Size = UDim2.new(1, 0, 0, 0),
@@ -918,8 +944,12 @@ function Gui.group(page, title)
 		BackgroundColor3 = COLORS.panel,
 		BorderSizePixel = 0,
 	}, page)
-	corner(box, 6)
-	outline(box)
+	corner(box, 10)
+	outline(box, COLORS.border)
+	create("UIGradient", {
+		Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(206, 212, 226)),
+		Rotation = 90,
+	}, box)
 
 	local inner = create("Frame", {
 		Size = UDim2.new(1, 0, 0, 0),
@@ -938,68 +968,110 @@ function Gui.group(page, title)
 		LayoutOrder = Gui.nextOrder(inner),
 		Size = UDim2.new(1, 0, 0, 16),
 		Text = title,
-		TextColor3 = COLORS.dim,
 		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.GothamMedium,
-		TextSize = 12,
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
 	})
+
+	if description then
+		label(inner, {
+			LayoutOrder = Gui.nextOrder(inner),
+			Size = UDim2.new(1, 0, 0, 14),
+			Text = description,
+			TextColor3 = COLORS.dim,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextSize = 11,
+		})
+	end
+
+	create("Frame", {
+		LayoutOrder = Gui.nextOrder(inner),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = COLORS.border,
+		BorderSizePixel = 0,
+	}, inner)
 
 	return inner
 end
 
----Checkbox bound to a setting.
+---Switch bound to a setting, with an ON/OFF readout.
 ---@param parent Instance
 ---@param text string
 ---@param key string
 function Gui.toggle(parent, text, key)
 	local row = create("TextButton", {
 		LayoutOrder = Gui.nextOrder(parent),
-		Size = UDim2.new(1, 0, 0, 24),
+		Size = UDim2.new(1, 0, 0, 28),
 		BackgroundTransparency = 1,
 		Text = "",
 		AutoButtonColor = false,
 	}, parent)
 
-	local box = create("Frame", {
-		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 0, 0.5, 0),
-		Size = UDim2.fromOffset(16, 16),
-		BackgroundColor3 = COLORS.field,
-		BorderSizePixel = 0,
-	}, row)
-	corner(box, 3)
-	outline(box, COLORS.borderStrong)
-
-	local mark = create("Frame", {
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(8, 8),
-		BackgroundColor3 = COLORS.accent,
-		BorderSizePixel = 0,
-	}, box)
-	corner(mark, 2)
-
 	label(row, {
-		Position = UDim2.fromOffset(26, 0),
-		Size = UDim2.new(1, -26, 1, 0),
+		Size = UDim2.new(1, -90, 1, 0),
 		Text = text,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	})
 
-	local function refresh()
-		mark.Visible = Settings[key] == true
+	local state = label(row, {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -46, 0.5, 0),
+		Size = UDim2.fromOffset(30, 14),
+		Text = "OFF",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+	})
+
+	local track = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(38, 20),
+		BackgroundColor3 = COLORS.field,
+		BorderSizePixel = 0,
+	}, row)
+	corner(track, 10)
+	local trackStroke = outline(track, COLORS.borderStrong)
+
+	local knob = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 3, 0.5, 0),
+		Size = UDim2.fromOffset(14, 14),
+		BackgroundColor3 = COLORS.dim,
+		BorderSizePixel = 0,
+	}, track)
+	corner(knob, 7)
+
+	local function refresh(animate)
+		local on = Settings[key] == true
+		local info = animate and SMOOTH or TweenInfo.new(0)
+		tween(track, { BackgroundColor3 = on and COLORS.accent or COLORS.field }, info)
+		tween(trackStroke, { Color = on and COLORS.accent or COLORS.borderStrong }, info)
+		tween(knob, {
+			Position = UDim2.new(0, on and 21 or 3, 0.5, 0),
+			BackgroundColor3 = on and Color3.fromRGB(255, 255, 255) or COLORS.dim,
+		}, info)
+		state.Text = on and "ON" or "OFF"
+		tween(state, { TextColor3 = on and COLORS.accent or COLORS.dim }, info)
 	end
 
+	connect(row.MouseEnter, function()
+		tween(trackStroke, { Thickness = 2 })
+	end)
+	connect(row.MouseLeave, function()
+		tween(trackStroke, { Thickness = 1 })
+	end)
 	connect(row.Activated, function()
 		Settings[key] = not Settings[key]
-		refresh()
+		refresh(true)
 		Config.queueSave()
 	end)
 
-	refresh()
+	refresh(false)
 end
 
----Bar slider bound to a setting, the value is written inside the bar.
+---Slider bound to a setting, the value is shown on the right.
 ---@param parent Instance
 ---@param text string
 ---@param key string
@@ -1011,49 +1083,89 @@ end
 function Gui.slider(parent, text, key, minimum, maximum, step, suffix, scroller)
 	local row = create("Frame", {
 		LayoutOrder = Gui.nextOrder(parent),
-		Size = UDim2.new(1, 0, 0, 38),
+		Size = UDim2.new(1, 0, 0, 42),
 		BackgroundTransparency = 1,
 	}, parent)
 
 	label(row, {
-		Size = UDim2.new(1, 0, 0, 16),
+		Size = UDim2.new(1, -80, 0, 18),
 		Text = text,
-		TextColor3 = COLORS.dim,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	})
 
-	local bar = create("Frame", {
-		Position = UDim2.fromOffset(0, 18),
-		Size = UDim2.new(1, 0, 0, 18),
+	local value = label(row, {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, 0, 0, 0),
+		Size = UDim2.fromOffset(80, 18),
+		TextColor3 = COLORS.accent,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Font = Enum.Font.GothamBold,
+	})
+
+	-- The hit area is taller than the bar so it is easy to grab on a phone.
+	local hit = create("Frame", {
+		Position = UDim2.fromOffset(0, 20),
+		Size = UDim2.new(1, 0, 0, 20),
+		BackgroundTransparency = 1,
+	}, row)
+
+	local track = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 0, 0.5, 0),
+		Size = UDim2.new(1, 0, 0, 5),
 		BackgroundColor3 = COLORS.field,
 		BorderSizePixel = 0,
-	}, row)
-	corner(bar, 4)
-	outline(bar)
+	}, hit)
+	corner(track, 3)
 
-	local fill = create("Frame", { BackgroundColor3 = COLORS.accentDim, BorderSizePixel = 0 }, bar)
-	corner(fill, 4)
-	local value = label(bar, { Size = UDim2.new(1, 0, 1, 0), ZIndex = 2 })
+	local fill = create("Frame", { BackgroundColor3 = COLORS.accent, BorderSizePixel = 0 }, track)
+	corner(fill, 3)
+	create("UIGradient", {
+		Color = ColorSequence.new(COLORS.accentDim, COLORS.accent),
+	}, fill)
+
+	local knob = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(12, 12),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+		BorderSizePixel = 0,
+	}, track)
+	corner(knob, 6)
+
+	local dragging, hovering = false, false
+	local function restyle()
+		local size = (dragging or hovering) and 16 or 12
+		tween(knob, { Size = UDim2.fromOffset(size, size) })
+	end
 
 	local function refresh()
-		local alpha = (Settings[key] - minimum) / (maximum - minimum)
+		local alpha = math.clamp((Settings[key] - minimum) / (maximum - minimum), 0, 1)
 		fill.Size = UDim2.new(alpha, 0, 1, 0)
+		knob.Position = UDim2.new(alpha, 0, 0.5, 0)
 		value.Text = tostring(Settings[key]) .. suffix
 	end
 
 	local function setFromInput(input)
-		local alpha = math.clamp((input.Position.X - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+		local alpha = math.clamp((input.Position.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
 		local raw = minimum + (maximum - minimum) * alpha
 		Settings[key] = math.clamp(math.floor(raw / step + 0.5) * step, minimum, maximum)
 		refresh()
 		Config.queueSave()
 	end
 
-	local dragging = false
-	connect(bar.InputBegan, function(input)
+	connect(hit.MouseEnter, function()
+		hovering = true
+		restyle()
+	end)
+	connect(hit.MouseLeave, function()
+		hovering = false
+		restyle()
+	end)
+	connect(hit.InputBegan, function(input)
 		if isPointer(input) then
 			dragging = true
 			scroller.ScrollingEnabled = false
+			restyle()
 			setFromInput(input)
 		end
 	end)
@@ -1068,35 +1180,113 @@ function Gui.slider(parent, text, key, minimum, maximum, step, suffix, scroller)
 		if dragging and isPointer(input) then
 			dragging = false
 			scroller.ScrollingEnabled = true
+			restyle()
 		end
 	end)
 
 	refresh()
 end
 
----Flat button.
+---Colors of a button for a style and whether it is switched on.
+---@param style string
+---@param active boolean
+---@return Color3, Color3, Color3
+local function buttonColors(style, active)
+	if style == "danger" then
+		return Color3.fromRGB(58, 28, 34), COLORS.bad, Color3.fromRGB(78, 34, 42)
+	end
+
+	if style == "primary" or active then
+		return COLORS.accent, Color3.fromRGB(255, 255, 255), Color3.fromRGB(78, 160, 255)
+	end
+
+	return COLORS.field, COLORS.text, COLORS.tab
+end
+
+---Button in one of three styles: primary, ghost or danger.
 ---@param parent Instance
 ---@param text string
 ---@param callback function
+---@param style string?
 ---@return TextButton
-function Gui.button(parent, text, callback)
+function Gui.button(parent, text, callback, style)
+	style = style or "ghost"
+	local base, textColor, hover = buttonColors(style, false)
+
 	local button = create("TextButton", {
 		LayoutOrder = Gui.nextOrder(parent),
-		Size = UDim2.new(1, 0, 0, 26),
-		BackgroundColor3 = COLORS.accent,
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundColor3 = base,
 		BorderSizePixel = 0,
 		Text = text,
-		TextColor3 = COLORS.text,
-		Font = Enum.Font.GothamMedium,
+		TextColor3 = textColor,
+		Font = Enum.Font.GothamBold,
 		TextSize = 12,
 		AutoButtonColor = false,
 	}, parent)
-	corner(button, 4)
+	corner(button, 8)
+	local stroke = outline(button, style == "ghost" and COLORS.borderStrong or base)
+	local scale = create("UIScale", {}, button)
+
+	Gui.buttons = Gui.buttons or setmetatable({}, { __mode = "k" })
+	Gui.buttons[button] = { style = style, base = base, hover = hover, stroke = stroke }
+
+	connect(button.MouseEnter, function()
+		tween(button, { BackgroundColor3 = Gui.buttons[button].hover })
+	end)
+	connect(button.MouseLeave, function()
+		tween(button, { BackgroundColor3 = Gui.buttons[button].base })
+		tween(scale, { Scale = 1 })
+	end)
+	connect(button.MouseButton1Down, function()
+		tween(scale, { Scale = 0.97 })
+	end)
+	connect(button.MouseButton1Up, function()
+		tween(scale, { Scale = 1 })
+	end)
 	connect(button.Activated, callback)
+
 	return button
 end
 
----Show a line in the Learn group.
+---Switch a button between its idle and active look.
+---@param button TextButton
+---@param active boolean
+function Gui.setButtonActive(button, active)
+	local data = Gui.buttons and Gui.buttons[button]
+	if not data then
+		return
+	end
+
+	local base, textColor, hover = buttonColors(data.style, active)
+	data.base, data.hover = base, hover
+	tween(button, { BackgroundColor3 = base, TextColor3 = textColor })
+	tween(data.stroke, { Color = active and COLORS.accent or (data.style == "ghost" and COLORS.borderStrong or base) })
+end
+
+---Read only row: a label and a value.
+---@param parent Instance
+---@param text string
+---@param value string
+function Gui.info(parent, text, value)
+	local row = create("Frame", {
+		LayoutOrder = Gui.nextOrder(parent),
+		Size = UDim2.new(1, 0, 0, 24),
+		BackgroundTransparency = 1,
+	}, parent)
+
+	label(row, { Size = UDim2.new(0.5, 0, 1, 0), Text = text, TextXAlignment = Enum.TextXAlignment.Left })
+	label(row, {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, 0, 0, 0),
+		Size = UDim2.new(0.5, 0, 1, 0),
+		Text = value,
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+end
+
+---Show a line in the Learn card.
 ---@param text string
 function Gui.setStatus(text)
 	if Gui.status then
@@ -1107,115 +1297,261 @@ end
 ---Show which learn mode is armed.
 function Gui.refreshLearn()
 	for mode, button in pairs(Gui.learnButtons or {}) do
-		button.BackgroundColor3 = Learn.mode == mode and COLORS.accentDim or COLORS.accent
+		Gui.setButtonActive(button, Learn.mode == mode)
 	end
 end
 
----Build the window: a title bar, a tab list on the left and one scrolling page per tab.
+---Whether any feature is switched on, for the status pill.
+---@return boolean
+local function scriptEnabled()
+	return Settings.autoBlock or Settings.sideM1 or Settings.consecBlock or Settings.shoveM1
+end
+
+---Build the window: top bar, navigation, pages, hide/show and close.
 function Gui.build()
 	local parent = (gethui and gethui()) or coreGui
-	local screen = create("ScreenGui", { Name = "0 stage", ResetOnSpawn = false, DisplayOrder = 50 }, parent)
+	local screen = create("ScreenGui", {
+		Name = "0 stage",
+		ResetOnSpawn = false,
+		DisplayOrder = 50,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, parent)
 	Gui.screen = screen
 
-	local window = create("Frame", {
-		Position = UDim2.new(0, 60, 0, 36),
-		Size = UDim2.fromOffset(470, 310),
-		BackgroundColor3 = COLORS.window,
-		BorderSizePixel = 0,
+	-- The holder is what moves, scales and hides; the shadow sits behind the window inside it.
+	local holder = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(560, 360),
+		BackgroundTransparency = 1,
 	}, screen)
-	corner(window, 8)
-	outline(window)
+	local holderScale = create("UIScale", {}, holder)
 
-	local sidebar = create("Frame", {
-		Size = UDim2.new(0, 112, 1, 0),
-		BackgroundColor3 = COLORS.sidebar,
-		BorderSizePixel = 0,
-	}, window)
-	corner(sidebar, 8)
-	create("Frame", {
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, 0, 0, 0),
-		Size = UDim2.new(0, 1, 1, 0),
-		BackgroundColor3 = COLORS.border,
-		BorderSizePixel = 0,
-	}, sidebar)
-
-	-- The title block is the drag handle.
-	local title = label(sidebar, {
-		Position = UDim2.fromOffset(12, 10),
-		Size = UDim2.new(1, -40, 0, 24),
-		Text = "0 stage",
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.GothamBold,
-		TextSize = 18,
-	})
-	label(sidebar, {
-		Position = UDim2.fromOffset(12, 34),
-		Size = UDim2.new(1, -20, 0, 12),
-		Text = "M1 TOOLS",
-		TextColor3 = COLORS.dim,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextSize = 9,
-	})
-
-	local close = create("TextButton", {
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -6, 0, 8),
-		Size = UDim2.fromOffset(22, 22),
-		BackgroundColor3 = COLORS.field,
-		BorderSizePixel = 0,
-		Text = "-",
-		TextColor3 = COLORS.text,
-		Font = Enum.Font.GothamBold,
-		TextSize = 14,
-	}, sidebar)
-	corner(close, 4)
-
-	local function header(text, y)
-		label(sidebar, {
-			Position = UDim2.fromOffset(12, y),
-			Size = UDim2.new(1, -20, 0, 14),
-			Text = text,
-			TextColor3 = COLORS.dim,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextSize = 11,
-		})
+	for index, spread in ipairs({ 30, 18, 8 }) do
+		local shadow = create("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, 0, 0.5, 6),
+			Size = UDim2.new(1, spread, 1, spread),
+			BackgroundColor3 = Color3.fromRGB(0, 0, 0),
+			BackgroundTransparency = 0.84 + index * 0.04,
+			BorderSizePixel = 0,
+			ZIndex = 1,
+		}, holder)
+		corner(shadow, 12 + spread / 2)
 	end
 
-	header("Features", 62)
-	header("Utility", 126)
+	local window = create("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = COLORS.window,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+	}, holder)
+	corner(window, 12)
+	create("UIGradient", {
+		Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(176, 186, 210)),
+		Rotation = 125,
+	}, window)
+
+	-- A light edge on the border that fades away from the top left corner.
+	local edge = outline(window, COLORS.accent, 0.45)
+	create("UIGradient", {
+		Color = ColorSequence.new(COLORS.accent, COLORS.borderStrong),
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(0.5, 0.7),
+			NumberSequenceKeypoint.new(1, 0.9),
+		}),
+		Rotation = 45,
+	}, edge)
+
+	-- Soft blue light along the top of the window.
+	local glow = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 110),
+		BackgroundColor3 = COLORS.accent,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+	}, window)
+	corner(glow, 12)
+	create("UIGradient", {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.86),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+		Rotation = 90,
+	}, glow)
+
+	-- Top bar: branding, status and window buttons. It is also the drag handle.
+	local topbar = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 42),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+	}, window)
+	create("Frame", {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 0, 1, 0),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = COLORS.border,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, topbar)
+
+	label(topbar, {
+		Position = UDim2.fromOffset(16, 0),
+		Size = UDim2.fromOffset(84, 42),
+		Text = '<font color="#2E8CFF">0</font> STAGE',
+		RichText = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamBlack,
+		TextSize = 16,
+		ZIndex = 3,
+	})
+
+	local pill = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 106, 0.5, 0),
+		Size = UDim2.fromOffset(74, 22),
+		BackgroundColor3 = COLORS.field,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, topbar)
+	corner(pill, 11)
+	outline(pill, COLORS.border)
+	local dot = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 9, 0.5, 0),
+		Size = UDim2.fromOffset(7, 7),
+		BackgroundColor3 = COLORS.dim,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+	}, pill)
+	corner(dot, 4)
+	local pillText = label(pill, {
+		Position = UDim2.fromOffset(22, 0),
+		Size = UDim2.new(1, -26, 1, 0),
+		Text = "IDLE",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+		ZIndex = 4,
+	})
+
+	---Small square button for the top bar.
+	local function barButton(offset, text, hoverColor)
+		local button = create("TextButton", {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, offset, 0.5, 0),
+			Size = UDim2.fromOffset(28, 28),
+			BackgroundColor3 = COLORS.field,
+			BackgroundTransparency = 0.3,
+			BorderSizePixel = 0,
+			Text = text,
+			TextColor3 = COLORS.text,
+			Font = Enum.Font.GothamBold,
+			TextSize = 16,
+			AutoButtonColor = false,
+			ZIndex = 4,
+		}, topbar)
+		corner(button, 8)
+		connect(button.MouseEnter, function()
+			tween(button, { BackgroundColor3 = hoverColor, BackgroundTransparency = 0 })
+		end)
+		connect(button.MouseLeave, function()
+			tween(button, { BackgroundColor3 = COLORS.field, BackgroundTransparency = 0.3 })
+		end)
+		return button
+	end
+
+	local hideButton = barButton(-46, "-", COLORS.tab)
+	local closeButton = barButton(-12, "x", Color3.fromRGB(96, 36, 46))
+
+	-- Navigation: a sidebar on wide windows, a tab strip on narrow ones.
+	local nav = create("Frame", {
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+	}, window)
+	local navList = create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, nav)
+	local navPadding = create("UIPadding", {}, nav)
+
+	local navHeader = label(nav, {
+		LayoutOrder = 0,
+		Size = UDim2.new(1, 0, 0, 20),
+		Text = "MENU",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+		ZIndex = 3,
+	})
+
+	local divider = create("Frame", {
+		BackgroundColor3 = COLORS.border,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, window)
+
+	local content = create("Frame", {
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		ZIndex = 3,
+	}, window)
+
+	local hint = label(window, {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 14, 1, -10),
+		Size = UDim2.fromOffset(100, 14),
+		Text = "Right Shift hides",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextSize = 10,
+		ZIndex = 3,
+	})
 
 	local pages, tabs = {}, {}
+	local selected = nil
+
 	local function select(name)
+		selected = name
 		for pageName, page in pairs(pages) do
 			local active = pageName == name
-			page.Visible = active
-			tabs[pageName].button.TextColor3 = active and COLORS.text or COLORS.dim
-			tabs[pageName].button.BackgroundTransparency = active and 0 or 1
-			tabs[pageName].bar.Visible = active
+			local tab = tabs[pageName]
+			tween(tab.button, {
+				BackgroundTransparency = active and 0.86 or 1,
+				TextColor3 = active and COLORS.text or COLORS.dim,
+			})
+			tween(tab.bar, { BackgroundTransparency = active and 0 or 1 })
+
+			if active and not page.Visible then
+				page.Position = UDim2.fromOffset(0, 10)
+				page.Visible = true
+				tween(page, { Position = UDim2.fromOffset(0, 0) }, SMOOTH)
+			elseif not active then
+				page.Visible = false
+			end
 		end
 	end
 
-	local function addPage(name, y)
+	local function addPage(name, order)
 		local page = create("ScrollingFrame", {
-			Position = UDim2.fromOffset(122, 10),
-			Size = UDim2.new(1, -132, 1, -20),
+			Size = UDim2.fromScale(1, 1),
 			BackgroundTransparency = 1,
 			BorderSizePixel = 0,
 			ScrollBarThickness = 3,
-			ScrollBarImageColor3 = COLORS.dim,
+			ScrollBarImageColor3 = COLORS.borderStrong,
 			CanvasSize = UDim2.new(),
 			AutomaticCanvasSize = Enum.AutomaticSize.Y,
 			Visible = false,
-		}, window)
+			ZIndex = 3,
+		}, content)
 		create("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, page)
-		create("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 8) }, page)
+		create("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 12) }, page)
 		pages[name] = page
 
 		local button = create("TextButton", {
-			Position = UDim2.fromOffset(8, y),
-			Size = UDim2.new(1, -16, 0, 30),
-			BackgroundColor3 = COLORS.tab,
+			LayoutOrder = order,
+			Size = UDim2.new(1, 0, 0, 32),
+			BackgroundColor3 = COLORS.accent,
 			BackgroundTransparency = 1,
 			BorderSizePixel = 0,
 			Text = name,
@@ -1224,19 +1560,34 @@ function Gui.build()
 			Font = Enum.Font.GothamMedium,
 			TextSize = 13,
 			AutoButtonColor = false,
-		}, sidebar)
-		corner(button, 6)
-		create("UIPadding", { PaddingLeft = UDim.new(0, 14) }, button)
+			ZIndex = 3,
+		}, nav)
+		corner(button, 8)
+		create("UIPadding", { PaddingLeft = UDim.new(0, 26) }, button)
 
+		-- The same small marker sits before every tab name.
 		local bar = create("Frame", {
 			AnchorPoint = Vector2.new(0, 0.5),
-			Position = UDim2.new(0, -10, 0.5, 0),
-			Size = UDim2.fromOffset(2, 16),
+			Position = UDim2.new(0, -16, 0.5, 0),
+			Size = UDim2.fromOffset(6, 6),
 			BackgroundColor3 = COLORS.accent,
+			BackgroundTransparency = 1,
 			BorderSizePixel = 0,
-			Visible = false,
+			ZIndex = 4,
 		}, button)
+		corner(bar, 3)
+
 		tabs[name] = { button = button, bar = bar }
+		connect(button.MouseEnter, function()
+			if selected ~= name then
+				tween(button, { BackgroundTransparency = 0.94 })
+			end
+		end)
+		connect(button.MouseLeave, function()
+			if selected ~= name then
+				tween(button, { BackgroundTransparency = 1 })
+			end
+		end)
 		connect(button.Activated, function()
 			select(name)
 		end)
@@ -1244,16 +1595,61 @@ function Gui.build()
 		return page
 	end
 
-	-- Combat: every feature lives here.
-	local combat = addPage("Combat", 80)
+	-- Fit the window to the screen and pick the navigation style.
+	local lastViewport = nil
+	local function applyLayout()
+		local camera = workspace.CurrentCamera
+		local viewport = camera and camera.ViewportSize or Vector2.new(800, 450)
+		lastViewport = viewport
 
-	local block = Gui.group(combat, "M1 Block")
+		local width = math.clamp(viewport.X - 24, 300, 580)
+		local height = math.clamp(viewport.Y - 24, 240, 380)
+		holder.Size = UDim2.fromOffset(width, height)
+
+		local wide = width >= 480
+		if wide then
+			nav.Position = UDim2.fromOffset(0, 50)
+			nav.Size = UDim2.new(0, 124, 1, -78)
+			navList.FillDirection = Enum.FillDirection.Vertical
+			navPadding.PaddingLeft = UDim.new(0, 10)
+			navPadding.PaddingRight = UDim.new(0, 8)
+			navHeader.Visible = true
+			divider.Position = UDim2.fromOffset(124, 54)
+			divider.Size = UDim2.new(0, 1, 1, -82)
+			divider.Visible = true
+			content.Position = UDim2.fromOffset(136, 52)
+			content.Size = UDim2.new(1, -148, 1, -62)
+			hint.Visible = true
+			for _, tab in pairs(tabs) do
+				tab.button.Size = UDim2.new(1, 0, 0, 32)
+			end
+		else
+			nav.Position = UDim2.fromOffset(0, 46)
+			nav.Size = UDim2.new(1, 0, 0, 34)
+			navList.FillDirection = Enum.FillDirection.Horizontal
+			navPadding.PaddingLeft = UDim.new(0, 18)
+			navPadding.PaddingRight = UDim.new(0, 8)
+			navHeader.Visible = false
+			divider.Visible = false
+			content.Position = UDim2.fromOffset(10, 86)
+			content.Size = UDim2.new(1, -20, 1, -94)
+			hint.Visible = false
+			for _, tab in pairs(tabs) do
+				tab.button.Size = UDim2.new(0, 84, 0, 30)
+			end
+		end
+	end
+
+	-- Combat: every feature lives here.
+	local combat = addPage("Combat", 1)
+
+	local block = Gui.group(combat, "M1 Block", "Blocks M1s thrown at you")
 	Gui.toggle(block, "Auto block", "autoBlock")
 	Gui.slider(block, "Block range", "blockRange", 0, 40, 1, " studs", combat)
 	Gui.slider(block, "Aim angle", "blockAim", 20, 90, 5, " deg", combat)
 	Gui.toggle(block, "Learned M1s only", "learnedM1Only")
 
-	local side = Gui.group(combat, "Side Dash M1")
+	local side = Gui.group(combat, "Side Dash M1", "M1 into a side dash, 0 ms is instant")
 	Gui.toggle(side, "Side dash M1", "sideM1")
 	Gui.toggle(side, "Close mode", "closeMode")
 	Gui.slider(side, "Close range", "closeRange", 0, 40, 1, " studs", combat)
@@ -1262,18 +1658,17 @@ function Gui.build()
 	Gui.slider(side, "Far range", "farRange", 0, 40, 1, " studs", combat)
 	Gui.slider(side, "Far delay", "farDelay", 0, 500, 10, " ms", combat)
 
-	local consec = Gui.group(combat, "Consecutive Block")
+	local consec = Gui.group(combat, "Consecutive Block", "Holds block through punch strings")
 	Gui.toggle(consec, "Consecutive block", "consecBlock")
 	Gui.slider(consec, "Range", "consecRange", 0, 40, 1, " studs", combat)
 
-	local shove = Gui.group(combat, "Shove M1")
+	local shove = Gui.group(combat, "Shove M1", "M1 into a shove")
 	Gui.toggle(shove, "Shove M1", "shoveM1")
 	Gui.slider(shove, "Range", "shoveRange", 0, 40, 1, " studs", combat)
 
-	-- Misc: learning moves, logging and unloading.
-	local misc = addPage("Misc", 144)
-
-	local learn = Gui.group(misc, "Learn")
+	-- Learn: teach the script a character's moves.
+	local learnPage = addPage("Learn", 2)
+	local learn = Gui.group(learnPage, "Learn Moves", "Use the move once to store it")
 	Gui.learnButtons = {}
 	local labels = { m1 = "Learn M1 (again to stop)", consec = "Learn consecutive", shove = "Learn shove" }
 	for _, mode in ipairs({ "m1", "consec", "shove" }) do
@@ -1301,96 +1696,109 @@ function Gui.build()
 		TextXAlignment = Enum.TextXAlignment.Left,
 	})
 
-	local other = Gui.group(misc, "Other")
-	Gui.toggle(other, "Debug log", "logging")
-	Gui.button(other, "Unload", function()
+	-- Settings: general configuration.
+	local settingsPage = addPage("Settings", 3)
+	local general = Gui.group(settingsPage, "General", "Menu and logging")
+	Gui.toggle(general, "Debug log", "logging")
+	Gui.info(general, "Hide key", "Right Shift")
+	Gui.button(general, "Unload script", function()
 		ZeroStage.detach()
-	end)
+	end, "danger")
 
+	applyLayout()
 	select("Combat")
 
-	-- Status chip at the bottom of the sidebar.
-	local chip = create("Frame", {
+	-- Hide and show: the window shrinks away and a small pill brings it back.
+	local opener = create("TextButton", {
 		AnchorPoint = Vector2.new(0, 1),
-		Position = UDim2.new(0, 8, 1, -8),
-		Size = UDim2.new(1, -16, 0, 36),
-		BackgroundColor3 = COLORS.field,
+		Position = UDim2.new(0, 14, 1, -14),
+		Size = UDim2.fromOffset(104, 30),
+		BackgroundColor3 = COLORS.window,
+		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
-	}, sidebar)
-	corner(chip, 6)
-	outline(chip)
-	local dot = create("Frame", {
-		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 8, 0.5, 0),
-		Size = UDim2.fromOffset(8, 8),
-		BackgroundColor3 = COLORS.bad,
-		BorderSizePixel = 0,
-	}, chip)
-	corner(dot, 4)
-	local chipTitle = label(chip, {
-		Position = UDim2.fromOffset(22, 4),
-		Size = UDim2.new(1, -26, 0, 14),
-		Text = "Auto block",
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.GothamMedium,
-		TextSize = 11,
-	})
-	local chipSub = label(chip, {
-		Position = UDim2.fromOffset(22, 18),
-		Size = UDim2.new(1, -26, 0, 12),
-		Text = "off",
-		TextColor3 = COLORS.dim,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextSize = 10,
-	})
+		Text = '<font color="#2E8CFF">0</font> STAGE',
+		RichText = true,
+		TextColor3 = COLORS.text,
+		Font = Enum.Font.GothamBlack,
+		TextSize = 13,
+		AutoButtonColor = false,
+		Visible = false,
+	}, screen)
+	corner(opener, 15)
+	local openerStroke = outline(opener, COLORS.accent, 1)
 
-	local nextChip = 0
-	connect(runService.Heartbeat, function()
-		local now = os.clock()
-		if now < nextChip then
+	local shown = true
+	local function setShown(show)
+		shown = show
+		if show then
+			holder.Visible = true
+			holderScale.Scale = 0.92
+			tween(holderScale, { Scale = 1 }, SMOOTH)
+			tween(opener, { BackgroundTransparency = 1, TextTransparency = 1 })
+			tween(openerStroke, { Transparency = 1 })
+			task.delay(0.15, function()
+				if shown then
+					opener.Visible = false
+				end
+			end)
+		else
+			tween(holderScale, { Scale = 0.92 }, SMOOTH)
+			opener.Visible = true
+			opener.BackgroundTransparency = 1
+			opener.TextTransparency = 1
+			tween(opener, { BackgroundTransparency = 0, TextTransparency = 0 })
+			tween(openerStroke, { Transparency = 0.2 })
+			task.delay(0.2, function()
+				if not shown then
+					holder.Visible = false
+				end
+			end)
+		end
+	end
+
+	connect(hideButton.Activated, function()
+		setShown(false)
+	end)
+	connect(opener.Activated, function()
+		setShown(true)
+	end)
+	connect(userInputService.InputBegan, function(input, processed)
+		if not processed and input.KeyCode == Enum.KeyCode.RightShift then
+			setShown(not shown)
+		end
+	end)
+
+	-- Close unloads the script; the first click asks, the second confirms.
+	local armed = false
+	connect(closeButton.Activated, function()
+		if armed then
+			ZeroStage.detach()
 			return
 		end
 
-		nextChip = now + 0.5
-		dot.BackgroundColor3 = Settings.autoBlock and COLORS.good or COLORS.bad
-		chipSub.Text = Settings.autoBlock and "on" or "off"
+		armed = true
+		closeButton.Text = "?"
+		tween(closeButton, { BackgroundColor3 = COLORS.bad, BackgroundTransparency = 0 })
+		task.delay(2, function()
+			if armed and closeButton.Parent then
+				armed = false
+				closeButton.Text = "x"
+				tween(closeButton, { BackgroundColor3 = COLORS.field, BackgroundTransparency = 0.3 })
+			end
+		end)
 	end)
 
-	-- Collapsed, the menu leaves a small square to bring it back.
-	local opener = create("TextButton", {
-		Position = UDim2.new(0, 12, 0.5, -18),
-		Size = UDim2.fromOffset(36, 36),
-		BackgroundColor3 = COLORS.window,
-		BorderSizePixel = 0,
-		Text = "0",
-		TextColor3 = COLORS.accent,
-		Font = Enum.Font.GothamBold,
-		TextSize = 16,
-		Visible = false,
-	}, screen)
-	corner(opener, 8)
-	outline(opener, COLORS.accent)
-
-	connect(close.Activated, function()
-		window.Visible = false
-		opener.Visible = true
-	end)
-	connect(opener.Activated, function()
-		window.Visible = true
-		opener.Visible = false
-	end)
-
-	-- Drag the window by its title.
+	-- Drag the window by the top bar.
 	local dragging, dragStart, startPosition = false, nil, nil
-	connect(title.InputBegan, function(input)
+	connect(topbar.InputBegan, function(input)
 		if isPointer(input) then
-			dragging, dragStart, startPosition = true, input.Position, window.Position
+			dragging, dragStart, startPosition = true, input.Position, holder.Position
 		end
 	end)
 	connect(userInputService.InputChanged, function(input)
 		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			local delta = input.Position - dragStart
-			window.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+			holder.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
 		end
 	end)
 	connect(userInputService.InputEnded, function(input)
@@ -1398,6 +1806,35 @@ function Gui.build()
 			dragging = false
 		end
 	end)
+
+	-- Status pill and screen size, checked a few times a second.
+	local nextCheck = 0
+	local wasEnabled = nil
+	connect(runService.Heartbeat, function()
+		local now = os.clock()
+		if now < nextCheck then
+			return
+		end
+
+		nextCheck = now + 0.25
+
+		local enabled = scriptEnabled() and true or false
+		if enabled ~= wasEnabled then
+			wasEnabled = enabled
+			pillText.Text = enabled and "ACTIVE" or "IDLE"
+			tween(pillText, { TextColor3 = enabled and COLORS.text or COLORS.dim })
+			tween(dot, { BackgroundColor3 = enabled and COLORS.good or COLORS.dim })
+		end
+
+		local camera = workspace.CurrentCamera
+		if camera and camera.ViewportSize ~= lastViewport then
+			applyLayout()
+		end
+	end)
+
+	-- Open with a short grow-in.
+	holderScale.Scale = 0.92
+	tween(holderScale, { Scale = 1 }, SMOOTH)
 end
 
 -- Main loop.

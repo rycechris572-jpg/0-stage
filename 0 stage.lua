@@ -64,6 +64,7 @@ local DEFAULTS = {
 	consecRange = 20,
 	shoveM1 = true,
 	shoveRange = 12,
+	friendCheck = true,
 	logging = true,
 }
 
@@ -95,6 +96,7 @@ local Block = { down = false, untilAt = 0, pausedUntil = 0 }
 local Enemies = { map = {} }
 local Threats = { active = {}, seen = setmetatable({}, { __mode = "k" }), pollAt = 0 }
 local Learn = { mode = nil }
+local Whitelist = { players = {}, friends = {}, rows = {} }
 local Gui = {}
 local remoteCache = nil
 local pingAverage = 60
@@ -198,6 +200,14 @@ function Config.load()
 			Learned[kind] = data.learned[kind]
 		end
 	end
+
+	if type(data.whitelist) == "table" then
+		for id, on in pairs(data.whitelist) do
+			if on == true then
+				Whitelist.players[tostring(id)] = true
+			end
+		end
+	end
 end
 
 ---Write settings and learned ids.
@@ -208,7 +218,7 @@ function Config.save()
 
 	pcall(makefolder, CONFIG_FOLDER)
 	pcall(function()
-		writefile(CONFIG_FILE, httpService:JSONEncode({ settings = Settings, learned = Learned }))
+		writefile(CONFIG_FILE, httpService:JSONEncode({ settings = Settings, learned = Learned, whitelist = Whitelist.players }))
 	end)
 end
 
@@ -424,6 +434,60 @@ local function pickZone(distance)
 	return nil, nil, nil
 end
 
+-- Whitelist.
+
+---Whether the script leaves this character alone: a whitelisted player, or a friend with the check on.
+---@param character Model
+---@return boolean
+function Whitelist.ignores(character)
+	local player = playersService:GetPlayerFromCharacter(character)
+	if not player then
+		return false
+	end
+
+	if Whitelist.players[tostring(player.UserId)] then
+		return true
+	end
+
+	return Settings.friendCheck and Whitelist.friends[player.UserId] == true
+end
+
+---Work out whether a player is our friend; the answer is cached and a failed lookup is retried.
+---@param player Player
+function Whitelist.checkFriend(player)
+	if player == localPlayer or Whitelist.friends[player.UserId] ~= nil then
+		return
+	end
+
+	task.spawn(function()
+		for _ = 1, 4 do
+			local ok, result = pcall(localPlayer.IsFriendsWith, localPlayer, player.UserId)
+			if ok then
+				Whitelist.friends[player.UserId] = result == true
+				if Whitelist.changed then
+					Whitelist.changed()
+				end
+
+				return
+			end
+
+			task.wait(3)
+			if not player.Parent then
+				return
+			end
+		end
+	end)
+end
+
+---Look up everyone's friend status now and for players who join later.
+function Whitelist.start()
+	for _, player in ipairs(playersService:GetPlayers()) do
+		Whitelist.checkFriend(player)
+	end
+
+	connect(playersService.PlayerAdded, Whitelist.checkFriend)
+end
+
 -- Threats.
 
 ---Which kind of move an enemy animation is, or nil when it is none we react to.
@@ -464,6 +528,10 @@ end
 ---@param track AnimationTrack
 ---@param polled boolean
 function Threats.onTrack(record, track, polled)
+	if Whitelist.ignores(record.character) then
+		return
+	end
+
 	local now = os.clock()
 	local last = Threats.seen[track]
 	if last and (polled or now - last < 0.05) then
@@ -535,6 +603,12 @@ end
 ---@param myRoot BasePart
 ---@return boolean True when the entry is finished.
 function Threats.evaluate(entry, now, myRoot)
+	-- Whitelisted mid move: forget it and let go of any block it was holding.
+	if Whitelist.ignores(entry.record.character) then
+		Threats.finish(entry)
+		return true
+	end
+
 	local kind = entry.kind
 	local distance, dot = measure(entry.record.root, myRoot)
 	local elapsed = now - entry.startedAt
@@ -994,11 +1068,14 @@ function Gui.group(page, title, description)
 	return inner
 end
 
----Switch bound to a setting, with an ON/OFF readout.
+---Switch bound to a setting (or to another table), with an ON/OFF readout.
 ---@param parent Instance
 ---@param text string
 ---@param key string
-function Gui.toggle(parent, text, key)
+---@param store table? Table that holds the value, the settings by default.
+---@return TextButton, TextLabel
+function Gui.toggle(parent, text, key, store)
+	store = store or Settings
 	local row = create("TextButton", {
 		LayoutOrder = Gui.nextOrder(parent),
 		Size = UDim2.new(1, 0, 0, 28),
@@ -1007,10 +1084,11 @@ function Gui.toggle(parent, text, key)
 		AutoButtonColor = false,
 	}, parent)
 
-	label(row, {
+	local nameLabel = label(row, {
 		Size = UDim2.new(1, -90, 1, 0),
 		Text = text,
 		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 	})
 
 	local state = label(row, {
@@ -1044,7 +1122,7 @@ function Gui.toggle(parent, text, key)
 	corner(knob, 7)
 
 	local function refresh(animate)
-		local on = Settings[key] == true
+		local on = store[key] == true
 		local info = animate and SMOOTH or TweenInfo.new(0)
 		tween(track, { BackgroundColor3 = on and COLORS.accent or COLORS.field }, info)
 		tween(trackStroke, { Color = on and COLORS.accent or COLORS.borderStrong }, info)
@@ -1063,12 +1141,14 @@ function Gui.toggle(parent, text, key)
 		tween(trackStroke, { Thickness = 1 })
 	end)
 	connect(row.Activated, function()
-		Settings[key] = not Settings[key]
+		local value = not store[key]
+		store[key] = (store == Settings) and value or (value or nil)
 		refresh(true)
 		Config.queueSave()
 	end)
 
 	refresh(false)
+	return row, nameLabel
 end
 
 ---Slider bound to a setting, the value is shown on the right.
@@ -1268,6 +1348,7 @@ end
 ---@param parent Instance
 ---@param text string
 ---@param value string
+---@return TextLabel
 function Gui.info(parent, text, value)
 	local row = create("Frame", {
 		LayoutOrder = Gui.nextOrder(parent),
@@ -1276,7 +1357,7 @@ function Gui.info(parent, text, value)
 	}, parent)
 
 	label(row, { Size = UDim2.new(0.5, 0, 1, 0), Text = text, TextXAlignment = Enum.TextXAlignment.Left })
-	label(row, {
+	return label(row, {
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, 0, 0, 0),
 		Size = UDim2.new(0.5, 0, 1, 0),
@@ -1299,6 +1380,82 @@ function Gui.refreshLearn()
 	for mode, button in pairs(Gui.learnButtons or {}) do
 		Gui.setButtonActive(button, Learn.mode == mode)
 	end
+end
+
+---Fill the Whitelist page: the friend check and a live list of the players in the server.
+---@param page ScrollingFrame
+function Gui.whitelist(page)
+	local friends = Gui.group(page, "Friends", "Friends are never reacted to")
+	Gui.toggle(friends, "Friend check", "friendCheck")
+	local count = Gui.info(friends, "Friends in server", "0")
+
+	local list = Gui.group(page, "Players", "Switch a player on to ignore them")
+	local empty = label(list, {
+		LayoutOrder = 90,
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = "No other players in the server",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	})
+
+	---Name shown for a player, with a tag when they are a friend.
+	local function describe(player)
+		local text = player.DisplayName == player.Name and player.Name or (player.DisplayName .. " (@" .. player.Name .. ")")
+		return Whitelist.friends[player.UserId] and (text .. "  [friend]") or text
+	end
+
+	---Add rows for new players, drop rows of players who left and keep the list sorted.
+	local function refresh()
+		local players = {}
+		for _, player in ipairs(playersService:GetPlayers()) do
+			if player ~= localPlayer then
+				table.insert(players, player)
+			end
+		end
+
+		table.sort(players, function(a, b)
+			return a.Name:lower() < b.Name:lower()
+		end)
+
+		local present, friendCount = {}, 0
+		for index, player in ipairs(players) do
+			local id = player.UserId
+			present[id] = true
+			if Whitelist.friends[id] then
+				friendCount += 1
+			end
+
+			local entry = Whitelist.rows[id]
+			if not entry then
+				local row, name = Gui.toggle(list, describe(player), tostring(id), Whitelist.players)
+				entry = { row = row, name = name }
+				Whitelist.rows[id] = entry
+			end
+
+			entry.name.Text = describe(player)
+			entry.row.LayoutOrder = 100 + index
+		end
+
+		for id, entry in pairs(Whitelist.rows) do
+			if not present[id] then
+				entry.row:Destroy()
+				Whitelist.rows[id] = nil
+			end
+		end
+
+		empty.Visible = #players == 0
+		count.Text = tostring(friendCount)
+	end
+
+	Whitelist.changed = refresh
+	connect(playersService.PlayerAdded, function()
+		task.defer(refresh)
+	end)
+	connect(playersService.PlayerRemoving, function()
+		task.defer(refresh)
+	end)
+
+	refresh()
 end
 
 ---Whether any feature is switched on, for the status pill.
@@ -1697,7 +1854,11 @@ function Gui.build()
 	})
 
 	-- Settings: general configuration.
-	local settingsPage = addPage("Settings", 3)
+	-- Whitelist: players the script never reacts to.
+	local whitelistPage = addPage("Whitelist", 3)
+	Gui.whitelist(whitelistPage)
+
+	local settingsPage = addPage("Settings", 4)
 	local general = Gui.group(settingsPage, "General", "Menu and logging")
 	Gui.toggle(general, "Debug log", "logging")
 	Gui.info(general, "Hide key", "Right Shift")
@@ -1888,6 +2049,7 @@ end
 ---Start everything.
 local function initializeScript()
 	Config.load()
+	Whitelist.start()
 	Gui.build()
 	Enemies.start()
 	Learn.bind()
